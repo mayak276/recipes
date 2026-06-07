@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Choose your ingredient</title>
+    <link rel="stylesheet" href="style/styles.css" />
+</head>
+<body>
+<div class="page">
+    <header class="header">
+        <div class="topbar">
+            <div class="logo">
+                <a href="index.html" style="text-decoration: none; color: inherit;">
+                    <div class="logo-mark"></div>
+                </a>
+            </div>
+
+            <nav class="menu">
+                <a href="index.html#about">About us</a>
+                <a href="index.html#contacts">Contacts</a>
+            </nav>
+        </div>
+    </header>
+
+    <main>
+        <section class="section ingredients-select">
+            <h2>Choose your ingredient</h2>
+        
+            <div class="ingredient-input">
+                <input type="text" id="ingredientText" placeholder="Enter ingredient">
+                <button type="button" onclick="addIngredient()">Add</button>
+            </div>
+        
+            <form class="ingredients-form" id="ingredientsForm">
+                <br>
+                
+                <div style="margin-bottom: 15px; text-align: left; font-size: 14px;">
+                    <label style="display: block; margin-bottom: 5px;">
+                        <input type="radio" name="searchMode" value="strict" checked> Strict mode (Only from my ingredients)
+                    </label>
+                    <label style="display: block;">
+                        <input type="radio" name="searchMode" value="flexible"> Flexible mode (Show missing ingredients)
+                    </label>
+                </div>
+
+                <button type="button" onclick="findRecipes()">Find Recipes</button>
+
+                <div id="recipes" style="margin-top: 20px; text-align: left;"></div>
+            </form>
+        </section>
+    </main>
+</div>
+
+<script>
+    const userIngredients = [];
+
+    // Базовые продукты, которые не нужно вводить пользователю
+    const pantryStaples = ["salt", "pepper", "water", "butter", "oil", "sugar", "flour"];
+
+    function addIngredient() {
+        const input = document.getElementById("ingredientText");
+        const value = input.value.trim().toLowerCase();
+
+        if (value === "") return;
+
+        if (!userIngredients.includes(value)) {
+            userIngredients.push(value);
+            
+            const form = document.getElementById("ingredientsForm");
+            const item = document.createElement("p");
+            item.className = "added-ingredient-item"; // Добавили класс для удобного скрытия
+            item.textContent = value;
+            
+            form.insertBefore(item, form.querySelector("div"));
+        }
+
+        input.value = ""; 
+    }
+
+    // Переписали функцию на современный и стабильный async/await
+    async function findRecipes() {
+        const recipesDiv = document.getElementById("recipes");
+        recipesDiv.innerHTML = ""; 
+
+        if (userIngredients.length === 0) {
+            recipesDiv.innerHTML = "<p style='color: red;'>Please add at least one ingredient first!</p>";
+            return;
+        }
+
+        // Прячем текстовые параграфы добавленных ингредиентов, чтобы освободить место под рецепты
+        document.querySelectorAll('.added-ingredient-item').forEach(el => el.style.display = 'none');
+
+        const searchMode = document.querySelector('input[name="searchMode"]:checked').value;
+        recipesDiv.innerHTML = "<p>Searching for recipes...</p>";
+
+        try {
+            // 1. Собираем запросы по всем ингредиентам параллельно
+            const fetchPromises = userIngredients.map(ing => 
+                fetch(`https://www.themealdb.com/api/json/v1/1/filter.php?i=${ing}`)
+                    .then(res => res.json())
+                    .then(data => data.meals || [])
+                    .catch(() => [])
+            );
+
+            // Дожидаемся ответов от всех поисковых запросов
+            const searchResults = await Promise.all(fetchPromises);
+            const allMeals = searchResults.flat();
+
+            if (allMeals.length === 0) {
+                recipesDiv.innerHTML = "<p>No recipes found with these ingredients. Try 'egg', 'chicken', or 'pasta'.</p>";
+                return;
+            }
+
+            // Убираем дубликаты ID блюд и берем первые 12 для глубокого анализа состава
+            const uniqueMealIds = [...new Set(allMeals.map(meal => meal.idMeal))].slice(0, 12);
+            let foundAny = false;
+
+            // 2. Последовательно или параллельно загружаем полные карточки каждого блюда
+            const detailPromises = uniqueMealIds.map(async (id) => {
+                try {
+                    const res = await fetch(`https://www.themealdb.com/api/json/v1/1/lookup.php?i=${id}`);
+                    const detailData = await res.json();
+                    if (!detailData.meals) return;
+                    
+                    const fullMeal = detailData.meals[0];
+                    
+                    // Собираем ингредиенты конкретного рецепта с сервера
+                    const recipeIngredients = [];
+                    for (let i = 1; i <= 20; i++) {
+                        const ing = fullMeal[`strIngredient${i}`];
+                        if (ing && ing.trim() !== "") {
+                            recipeIngredients.push(ing.trim().toLowerCase());
+                        }
+                    }
+
+                    // Умное сравнение строк без учета окончаний множественного числа
+                    const match = (a, b) => {
+                        const clean = s => s.replace(/(s|es)$/, '');
+                        return clean(a).includes(clean(b)) || clean(b).includes(clean(a));
+                    };
+
+                    // Проверка 1: Есть ли в рецепте ВСЕ продукты, введенные пользователем?
+                    const hasAllUserInputs = userIngredients.every(userIng => 
+                        recipeIngredients.some(reqIng => match(reqIng, userIng))
+                    );
+
+                    if (!hasAllUserInputs) return; 
+
+                    // Проверка 2: Вычисляем недостающие ингредиенты
+                    const missing = recipeIngredients.filter(reqIng => {
+                        const isStaple = pantryStaples.some(staple => match(reqIng, staple));
+                        if (isStaple) return false;
+                        return !userIngredients.some(userIng => match(reqIng, userIng));
+                    });
+
+                    // Фильтр строгого режима
+                    if (searchMode === "strict" && missing.length > 0) return;
+
+                    foundAny = true;
+
+                    // Отрисовка карточки на страницу
+                    const recipeContainer = document.createElement("div");
+                    recipeContainer.style.marginBottom = "25px";
+                    recipeContainer.style.padding = "15px";
+                    recipeContainer.style.background = "rgba(0,0,0,0.03)";
+                    recipeContainer.style.borderRadius = "5px";
+
+                    const recipeName = document.createElement("h3");
+                    recipeName.textContent = fullMeal.strMeal;
+                    recipeName.style.color = "#ff6b6b";
+
+                    const recipeInstructions = document.createElement("p");
+                    recipeInstructions.innerHTML = `<strong>Instructions:</strong><br>${fullMeal.strInstructions.replace(/\r\n|\r|\n/g, '<br>')}`;
+                    recipeInstructions.style.fontSize = "14px";
+                    recipeInstructions.style.lineHeight = "1.5";
+
+                    recipeContainer.appendChild(recipeName);
+
+                    if (searchMode === "flexible" && missing.length > 0) {
+                        const missingElem = document.createElement("p");
+                        missingElem.style.color = "#d9534f";
+                        missingElem.innerHTML = `<strong>⚠️ Missing ingredients:</strong> ${missing.join(', ')}`;
+                        recipeContainer.appendChild(missingElem);
+                    } else {
+                        const perfectElem = document.createElement("p");
+                        perfectElem.style.color = "#5cb85c";
+                        perfectElem.innerHTML = `<strong>✅ Perfect match! You have everything for this.</strong>`;
+                        recipeContainer.appendChild(perfectElem);
+                    }
+
+                    recipeContainer.appendChild(recipeInstructions);
+                    recipesDiv.appendChild(recipeContainer);
+                } catch (err) {
+                    console.error("Error loading meal details:", err);
+                }
+            });
+
+            // Ждем завершения анализа всех карточек блюд
+            await Promise.all(detailPromises);
+
+            if (!foundAny) {
+                recipesDiv.innerHTML = "<p>No recipes match your criteria. In Strict mode, make sure you've added the main ingredients (e.g., try adding 'egg' and 'cheese' together).</p>";
+            }
+
+        } catch (error) {
+            console.error("General fetch error:", error);
+            recipesDiv.innerHTML = "<p style='color: red;'>Service temporarily unavailable. Please try again.</p>";
+        }
+    }
+</script>
+</body>
+</html>
